@@ -1,0 +1,16 @@
+services:
+  sync:
+    build: .
+    container_name: aniyomi-sync
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      PORT: 8787
+      HOST: 0.0.0.0
+      STATE_FILE: /data/state.json
+      REQUEST_WINDOW_MS: 300000
+      PAIRING_PASSWORD: ${PAIRING_PASSWORD:-}
+      APPROVAL_TOKEN: ${APPROVAL_TOKEN:-}
+    volumes:
+      - ./data:/data
