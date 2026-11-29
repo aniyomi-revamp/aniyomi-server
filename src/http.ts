@@ -8,10 +8,25 @@ import { fingerprint, isFresh, verifySignature } from './crypto.js';
 import { Hub, type Client } from './hub.js';
 import type { Identity } from './identity.js';
 import { parseJson64 } from './json64.js';
-import type { SyncManifest } from './models.js';
+import {
+  CATEGORY_KIND,
+  Item,
+  itemJson,
+  manifestJson,
+  repoManifestJson,
+  requestJson,
+} from './models.js';
 import { parseSyncRequest } from './schema.js';
-import { applyItems, fullRequest, manifestOf, requestFor } from './state.js';
-import { manifestJson } from './models.js';
+import {
+  MAX_PAGE_ITEMS,
+  applyItems,
+  categoryData,
+  dataFor,
+  fullRequest,
+  manifestOf,
+  requestFor,
+} from './state.js';
+import type { RequestLog } from './requests.js';
 import type { Store } from './store.js';
 
 const big = JSONbig({ useNativeBigInt: true, storeAsString: false });
@@ -40,6 +55,7 @@ export interface ServerOptions {
   approvalToken: string;
   identity: Identity;
   log: (message: string) => void;
+  requests: RequestLog;
 }
 
 interface Verified {
@@ -68,8 +84,10 @@ export class SyncServer {
     private readonly store: Store,
     private readonly options: ServerOptions,
   ) {
-    this.hub = new Hub(options.log);
-    this.app.use(
+    this.hub = new Hub((message) => {
+      options.log(message.length > 300 ? `${message.slice(0, 300)}...` : message);
+      options.requests.write(message);
+    });    this.app.use(
       express.json({
         limit: '8mb',
         verify: (request, _response, buffer) => {
@@ -77,6 +95,21 @@ export class SyncServer {
         },
       }),
     );
+    this.app.use((request, response, next) => {
+      const started = Date.now();
+      response.on('finish', () => {
+        this.options.requests.http({
+          method: request.method,
+          path: request.originalUrl,
+          status: response.statusCode,
+          durationMs: Date.now() - started,
+          device: request.auth?.fingerprint ?? '',
+          requestBody: request.rawBody ?? '',
+          responseBody: responsePayload(response),
+        });
+      });
+      next();
+    });
     this.app.use((error: Error, _request: Request, response: Response, next: NextFunction) => {
       if (error instanceof SyntaxError) {
         send(response, 400, { error: 'invalid json' });
@@ -150,12 +183,59 @@ export class SyncServer {
     });
 
     this.app.get('/api/v1/manifest', this.guard('manifest'), (request, response) => {
-      void request;
-      send(response, 200, manifestJson(manifestOf(this.state)));
+      const repo = String(request.query.repo ?? '');
+      const entry = String(request.query.entry ?? '');
+      const manifest = manifestOf(this.state);
+      if (repo.length === 0) {
+        send(response, 200, { hash: manifest.root });
+        return;
+      }
+      const repoState = this.state.get(repo);
+      const repoManifest = manifest.repos[repo];
+      if (!repoManifest) {
+        if (entry.length > 0) {
+          send(response, 404, { error: 'unknown entry' });
+          return;
+        }
+        send(response, 200, {
+          hash: 0n,
+          entries: { active: {}, deleted: {} },
+          categories: { active: {}, deleted: {} },
+        });
+        return;
+      }
+      if (entry.length === 0) {
+        send(response, 200, repoManifestJson(repoManifest));
+        return;
+      }
+      const entryManifest = repoState?.entryManifest(entry);
+      if (!entryManifest) {
+        send(response, 404, { error: 'unknown entry' });
+        return;
+      }
+      send(response, 200, {
+        hash: entryManifest.hash,
+        items: Object.fromEntries(entryManifest.items),
+      });
+    });
+
+    this.app.get('/api/v1/data', this.guard('data', 'query'), (request, response) => {
+      const repo = String(request.query.repo ?? '');
+      if (repo.length === 0) {
+        send(response, 400, { error: 'missing repo' });
+        return;
+      }
+      const cursor = Number(request.query.cursor ?? 0) || 0;
+      const limit = Number(request.query.limit ?? MAX_PAGE_ITEMS) || MAX_PAGE_ITEMS;
+      const page =
+        String(request.query.kind ?? '') === CATEGORY_KIND
+          ? categoryData(this.state, repo, cursor, limit)
+          : dataFor(this.state, repo, String(request.query.entry ?? ''), cursor, limit);
+      send(response, 200, requestJson(page));
     });
 
     this.app.get('/api/v1/state', this.guard('state'), (_request, response) => {
-      send(response, 200, fullRequest(this.state));
+      send(response, 200, requestJson(fullRequest(this.state)));
     });
 
     this.app.get('/api/v1/devices', this.guard('devices'), (_request, response) => {
@@ -165,12 +245,16 @@ export class SyncServer {
       });
     });
 
-    this.app.post('/api/v1/sync', this.guard('sync', true), (request, response) => {
-      this.handleSync(request, response);
+    this.app.post('/api/v1/push', this.guard('push', 'body'), (request, response) => {
+      this.handlePush(request, response);
     });
 
-    this.app.post('/api/v1/progress', this.guard('progress', true), (request, response) => {
-      this.handleSync(request, response);
+    this.app.post('/api/v1/sync', this.guard('sync', 'body'), (request, response) => {
+      this.handlePush(request, response);
+    });
+
+    this.app.post('/api/v1/progress', this.guard('progress', 'body'), (request, response) => {
+      this.handlePush(request, response);
     });
 
     this.app.use((_request, response) => send(response, 404, { error: 'not found' }));
@@ -208,7 +292,7 @@ export class SyncServer {
   }
 
   private handlePair(request: Request, response: Response): void {
-    const verified = this.verify(request, 'pair', true);
+    const verified = this.verify(request, 'pair', 'body');
     if ('error' in verified) {
       send(response, verified.status, { status: verified.error });
       return;
@@ -226,6 +310,7 @@ export class SyncServer {
         return;
       }
       this.register(verified);
+      request.auth = verified;
       send(response, 200, { status: 'paired', ...this.identity() });
       return;
     }
@@ -270,20 +355,22 @@ export class SyncServer {
     send(response, 200, { status });
   }
 
-  private handleSync(request: Request, response: Response): void {
+  private handlePush(request: Request, response: Response): void {
+    const started = Date.now();
     const raw = request.rawBody ?? '';
     let body: unknown = request.body;
-    if (raw.length > 0)
+    if (raw.length > 0) {
       try {
         body = parseJson64(raw);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         this.options.log(
-          `invalid json from ${request.auth?.fingerprint ?? 'unknown'} (${raw.length} bytes): ${message} :: ${raw.slice(0, 300)}`,
+          `invalid json from ${request.auth?.fingerprint ?? 'unknown'} (${raw.length} bytes): ${message}`,
         );
         send(response, 400, { error: 'invalid json' });
         return;
       }
+    }
     const parsed = parseSyncRequest(body);
     if (!parsed.ok) {
       this.options.log(`rejected sync from ${request.auth?.fingerprint ?? 'unknown'}: ${parsed.error}`);
@@ -293,20 +380,32 @@ export class SyncServer {
 
     const changed = applyItems(this.state, parsed.request.data);
     this.store.markChanged(changed);
-    if (changed.length > 0) {
-      this.hub.broadcast(
-        { type: 'items', data: changed, root: manifestOf(this.state).root },
-        request.auth?.fingerprint ?? null,
-      );
-    }
+    this.broadcastChanged(changed, request.auth?.fingerprint ?? null);
     this.options.log(
-      `sync from ${request.auth?.fingerprint ?? 'unknown'}: ${parsed.request.data.length} item(s) in, ` +
-        `${changed.length} changed`,
+      `push from ${request.auth?.fingerprint ?? 'unknown'}: ${parsed.request.data.length} item(s) in, ` +
+        `${changed.length} changed, ${Date.now() - started}ms`,
     );
-    send(response, 200, requestFor(this.state, parsed.request));
+    send(response, 200, { status: 'ok', changed: changed.length, root: manifestOf(this.state).root });
   }
 
-  private verify(request: Request, op: string, withBody = false): Verified | { error: string; status: number } {
+  private broadcastChanged(changed: Item[], originFingerprint: string | null): void {
+    if (changed.length === 0) return;
+    const delivered = this.hub.broadcast(
+      {
+        type: 'items',
+        data: changed.map((item) => itemJson(item)),
+        root: manifestOf(this.state).root,
+      },
+      originFingerprint,
+    );
+    this.options.log(`broadcast ${changed.length} item(s) to ${delivered} socket(s)`);
+  }
+
+  private verify(
+    request: Request,
+    op: string,
+    mode: 'none' | 'body' | 'query' = 'none',
+  ): Verified | { error: string; status: number } {
     const publicKey = header(request, 'x-public-key');
     const timestamp = Number(header(request, 'x-timestamp'));
     const signature = header(request, 'x-signature');
@@ -316,7 +415,8 @@ export class SyncServer {
     if (!isFresh(timestamp, this.options.requestWindowMs)) {
       return { error: 'expired request', status: 401 };
     }
-    const body = withBody ? (request.rawBody ?? '') : '';
+    const body =
+      mode === 'body' ? (request.rawBody ?? '') : mode === 'query' ? queryOf(request) : '';
     const signed = body.length > 0 ? `${op}\n${timestamp}\n${body}` : `${op}\n${timestamp}`;
     if (!verifySignature(publicKey, signed, signature)) {
       return { error: 'invalid signature', status: 403 };
@@ -329,9 +429,9 @@ export class SyncServer {
     };
   }
 
-  private guard(op: string, withBody = false) {
+  private guard(op: string, mode: 'none' | 'body' | 'query' = 'none') {
     return (request: Request, response: Response, next: NextFunction): void => {
-      const verified = this.verify(request, op, withBody);
+      const verified = this.verify(request, op, mode);
       if ('error' in verified) {
         send(response, verified.status, { error: verified.error });
         return;
@@ -374,6 +474,7 @@ export class SyncServer {
     const deviceFingerprint = valid ? fingerprint(publicKey) : '';
     const known = valid && this.store.devices.has(deviceFingerprint);
     if (!valid || (!known && this.options.pairingPassword.length > 0)) {
+      this.options.requests.write(`ws connect rejected ${request.socket.remoteAddress ?? ''}`);
       socket.close(4403, 'forbidden');
       return;
     }
@@ -388,9 +489,9 @@ export class SyncServer {
       type: device?.type ?? '',
     });
 
-    this.hub.send(client, { 
-      type: 'manifest', 
-      manifest: manifestJson(manifestOf(this.state))
+    this.hub.send(client, {
+      type: 'manifest',
+      manifest: { hash: manifestOf(this.state).root },
     });
 
     socket.on('message', (data) => this.onMessage(client, data.toString()));
@@ -403,11 +504,13 @@ export class SyncServer {
     try {
       message = parseJson64(text) as Record<string, unknown>;
     } catch {
+      this.options.requests.ws('in', client.fingerprint, 'invalid json');
       this.hub.send(client, { type: 'error', error: 'invalid json' });
       return;
     }
 
     if (message.type === 'ping') {
+      this.options.requests.ws('in', client.fingerprint, 'ping', text);
       this.hub.send(client, { type: 'pong' });
       return;
     }
@@ -415,25 +518,33 @@ export class SyncServer {
     if (message.type === 'sync') {
       const parsed = parseSyncRequest(message);
       if (!parsed.ok) {
+        this.options.requests.ws('in', client.fingerprint, `sync rejected: ${parsed.error}`, text);
         this.hub.send(client, { type: 'error', error: parsed.error });
         return;
       }
       const changed = applyItems(this.state, parsed.request.data);
       this.store.markChanged(changed);
-      if (changed.length > 0) {
-        this.hub.broadcast(
-          { type: 'items', data: changed, root: manifestOf(this.state).root },
-          client.fingerprint,
-        );
-      }
-      this.hub.send(client, { type: 'ack', data: requestFor(this.state, parsed.request) });
+      this.options.requests.ws(
+        'in',
+        client.fingerprint,
+        `sync items=${parsed.request.data.length} changed=${changed.length}`,
+        text,
+      );
+      this.broadcastChanged(changed, client.fingerprint);
+      this.hub.send(client, { type: 'ack', data: requestJson(requestFor(this.state, parsed.request)) });
       return;
     }
 
     if (message.type === 'manifest') {
-      const manifest = manifestJson(manifestOf(this.state));
-      this.hub.send(client, { type: 'manifest', manifest });
+      this.options.requests.ws('in', client.fingerprint, 'manifest', text);
+      this.hub.send(client, {
+        type: 'manifest',
+        manifest: { hash: manifestOf(this.state).root },
+      });
+      return;
     }
+
+    this.options.requests.ws('in', client.fingerprint, `unknown type=${String(message.type)}`, text);
   }
 }
 
@@ -443,11 +554,24 @@ function header(request: Request, name: string): string {
   return value ?? '';
 }
 
+function queryOf(request: Request): string {
+  const url = request.originalUrl ?? '';
+  const index = url.indexOf('?');
+  return index < 0 ? '' : url.substring(index + 1);
+}
+
 function bodyPassword(request: Request): string {
   const body = request.body as { password?: unknown } | undefined;
   return typeof body?.password === 'string' ? body.password : '';
 }
 
 function send(response: Response, status: number, body: unknown): void {
-  response.status(status).type('application/json; charset=utf-8').send(big.stringify(body));
+  const payload = big.stringify(body);
+  response.locals.payload = payload;
+  response.status(status).type('application/json; charset=utf-8').send(payload);
+}
+
+function responsePayload(response: Response): string {
+  const payload = (response.locals as { payload?: unknown }).payload;
+  return typeof payload === 'string' ? payload : '';
 }

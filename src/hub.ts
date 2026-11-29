@@ -43,7 +43,9 @@ export class Hub {
 
   send(client: Client, message: unknown): void {
     if (client.socket.readyState !== client.socket.OPEN) return;
-    client.socket.send(serialize(message));
+    const payload = serialize(message);
+    client.socket.send(payload);
+    this.log(`sent to ${client.fingerprint} (${client.name || 'unnamed'}): ${describe(message)} ${payload}`);
   }
 
   broadcast(message: unknown, originFingerprint: string | null): number {
@@ -54,11 +56,21 @@ export class Hub {
       for (const client of bucket) {
         if (client.socket.readyState !== client.socket.OPEN) continue;
         client.socket.send(payload);
+        this.log(`sent to ${client.fingerprint} (${client.name || 'unnamed'}): ${describe(message)} ${payload}`);
         delivered++;
       }
     }
     return delivered;
   }
+}
+
+function describe(message: unknown): string {
+  if (!message || typeof message !== 'object') return typeof message;
+  const map = message as Record<string, unknown>;
+  const type = String(map.type ?? 'unknown');
+  if (Array.isArray(map.data)) return `${type} items=${map.data.length}`;
+  if (map.manifest) return type;
+  return type;
 }
 
 function serialize(message: unknown): string {

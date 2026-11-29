@@ -1,20 +1,25 @@
 import {
+  CategoryState,
+  Item,
+  ItemDelete,
+  ItemOf,
+  ItemState,
+  RepoName,
+  RepoManifest,
   RepoState,
-  categoryHash,
+  SyncManifest,
+  SyncRequest,
+  categoryDeleteItemOf,
+  categoryItemOf,
   entryKey,
+  isCategoryDeleteItem,
   isCategoryItem,
+  isDeleteItem,
   isItemState,
-  itemHash,
   itemOf,
   rootManifest,
-  type Item,
-  type ItemOf,
-  type CategoryState,
-  type ItemState,
-  type RepoManifest,
-  type RepoName,
-  type SyncManifest,
-  type SyncRequest,
+  isEmptyRepo,
+  strCompare,
 } from './models.js';
 
 export type Repos = Map<RepoName, RepoState>;
@@ -26,7 +31,7 @@ export function createRepos(): Repos {
 export function repoFor(repos: Repos, name: RepoName): RepoState {
   let repo = repos.get(name);
   if (!repo) {
-    repo = new RepoState();
+    repo = new RepoState(name);
     repos.set(name, repo);
   }
   return repo;
@@ -35,7 +40,8 @@ export function repoFor(repos: Repos, name: RepoName): RepoState {
 export function manifestOf(repos: Repos): SyncManifest {
   const manifests: Record<RepoName, RepoManifest> = {};
   for (const [name, repo] of repos) {
-    manifests[name] = repo.manifest();
+    const manifest = repo.manifest();
+    if (!isEmptyRepo(manifest)) manifests[name] = manifest;
   }
   return rootManifest(manifests);
 }
@@ -43,114 +49,128 @@ export function manifestOf(repos: Repos): SyncManifest {
 export function applyItems(repos: Repos, items: Item[]): Item[] {
   const changed: Item[] = [];
   const now = Date.now();
-
-  const byRepo = new Map<RepoName, Item[]>();
+  const grouped = new Map<RepoName, Item[]>();
   for (const item of items) {
-    const bucket = byRepo.get(item.repo) ?? [];
+    const bucket = grouped.get(item.repo) ?? [];
     bucket.push(item);
-    byRepo.set(item.repo, bucket);
+    grouped.set(item.repo, bucket);
   }
 
-  for (const [name, repoItems] of byRepo) {
+  for (const [name, bucket] of grouped) {
     const repo = repoFor(repos, name);
-    const states = repoItems.filter((item) => isItemState(item.payload));
-    if (states.length > 0) {
-      repo.kind = states[0].kind;
-      const touched = repo.applyItems(states.map((item) => item.payload as ItemState));
-      for (const [key, merged] of touched) {
-        if (!repo.entry(key)) continue;
-        for (const state of merged) {
-          changed.push(itemOf(name, repo.kind, now, state));
-        }
+
+    for (const item of bucket) {
+      if (!isDeleteItem(item)) continue;
+      repo.addDelete(item);
+      changed.push(item);
+    }
+    for (const item of bucket) {
+      if (!isCategoryDeleteItem(item)) continue;
+      repo.addCategoryDelete(item);
+      changed.push(item);
+    }
+
+    const updates = bucket.filter((item): item is ItemState => isItemState(item.payload));
+    if (updates.length > 0) {
+      repo.kind = updates[0].kind;
+      const touched = repo.applyItems(updates);
+      for (const merged of touched.values()) {
+        for (const state of merged) changed.push(itemOf(name, state.kind, now, state.payload));
       }
     }
 
-    const categories = repoItems.filter(isCategoryItem).map((item) => item.payload);    if (categories.length > 0) {
-      const kind = repoItems.find(isCategoryItem)?.kind ?? 'category';
+    const categories = bucket
+      .filter((item): item is ItemOf<CategoryState> => isCategoryItem(item))
+      .map((item) => item.payload);
+    if (categories.length > 0) {
       for (const category of repo.applyCategories(categories)) {
-        changed.push({ repo: name, kind, time: now, hash: categoryHash(category), payload: category });
+        changed.push(categoryItemOf(name, now, category));
       }
-    }  }
+    }
+  }
 
   return changed;
 }
 
-export function requestFor(repos: Repos, request: SyncRequest): SyncRequest {
-  const root = manifestOf(repos).root;
-  if (request.data.length === 0) {
-    return { root, data: allItems(repos) };
+export function allItems(repos: Repos): Item[] {
+  const items: Item[] = [];
+  const now = Date.now();
+  for (const [name, repo] of repos) {
+    for (const entry of repo.entries.values()) {
+      for (const item of repo.entryItems(entryKey(entry.ref).toString())) {
+        items.push(itemOf(name, item.kind, now, item.payload));
+      }
+    }
+    for (const category of repo.allCategories()) {
+      items.push(categoryItemOf(name, now, category));
+    }
+    for (const deleteItem of repo.deletesFor()) {
+      items.push(deleteItem);
+    }
+    for (const categoryDelete of repo.categoryDeletesFor()) {
+      items.push(categoryDelete);
+    }
   }
-
-  const keys = new Map<RepoName, Set<string>>();
-  for (const item of request.data) {
-    if (!isItemState(item.payload)) continue;
-    const bucket = keys.get(item.repo) ?? new Set<string>();
-    bucket.add(entryKey(item.payload.entry).toString());
-    keys.set(item.repo, bucket);
-  }
-
-  const data: Item[] = [];
-  for (const [name, entryKeys] of keys) {
-    data.push(...itemsOf(repos, name, entryKeys));
-  }
-  data.push(...categoryItems(repos));
-  return { root, data };
+  return items;
 }
 
 export function fullRequest(repos: Repos): SyncRequest {
-  return { root: manifestOf(repos).root, data: allItems(repos) };
+  return { root: manifestOf(repos).root, data: allItems(repos), cursor: 0, ended: true };
 }
 
-export function deltaFor(repos: Repos, remote: SyncManifest): SyncRequest {
-  const data: Item[] = [];
-  for (const [name, repo] of repos) {
-    const remoteRepo = remote.repos[name];
-    const keys = new Set([...repo.entries.keys(), ...(remoteRepo ? remoteRepo.entries.keys() : [])]);
-    const differing = new Set<string>();
-    for (const key of keys) {
-      const local = repo.entry(key)?.hash ?? 0n;
-      const other = remoteRepo?.entries.get(key) ?? 0n;
-      if (local !== other) differing.add(key);
-    }
-    data.push(...itemsOf(repos, name, differing));
+export function requestFor(repos: Repos, _request: SyncRequest): SyncRequest {
+  return fullRequest(repos);
+}
+
+export function dataFor(
+  repos: Repos,
+  name: RepoName,
+  entryKeyValue: string,
+  cursor: number,
+  limit: number,
+): SyncRequest {
+  const root = manifestOf(repos).root;
+  const repo = repos.get(name);
+  if (!repo) return { root, data: [], cursor: 0, ended: true };
+  const now = Date.now();
+  const items: Item[] = [];
+  const deleteItem = repo.deletes.get(entryKeyValue);
+  if (deleteItem) items.push(deleteItem);
+  for (const item of repo.entryItems(entryKeyValue)) {
+    items.push(itemOf(name, item.kind, now, item.payload));
   }
-  return { root: manifestOf(repos).root, data };
+  return page(root, items, cursor, limit);
 }
 
-export function allItems(repos: Repos): Item[] {
-  const data: Item[] = [];
-  for (const [name, repo] of repos) {
-    data.push(...itemsOf(repos, name, repo.entries.keys()));
-  }
-  data.push(...categoryItems(repos));
-  return data;
+export function categoryData(repos: Repos, name: RepoName, cursor: number, limit: number): SyncRequest {
+  const root = manifestOf(repos).root;
+  const repo = repos.get(name);
+  if (!repo) return { root, data: [], cursor: 0, ended: true };
+  const now = Date.now();
+  const items: Item[] = [];
+  for (const category of repo.allCategories()) items.push(categoryItemOf(name, now, category));
+  for (const categoryDelete of repo.categoryDeletesFor()) items.push(categoryDelete);
+  return page(root, items, cursor, limit);
 }
 
-function itemsOf(repos: Repos, name: RepoName, keys: Iterable<string>): Item[] {
+export function page(root: bigint, items: Item[], cursor: number, limit: number): SyncRequest {
+  const size = Math.min(Math.max(limit, 1), MAX_PAGE_ITEMS);
+  const from = Math.min(Math.max(cursor, 0), items.length);
+  const to = Math.min(from + size, items.length);
+  return { root, data: items.slice(from, to), cursor: to, ended: to >= items.length };
+}
+
+export function itemsOfEntry(repos: Repos, name: RepoName, keys: Set<string>): Item[] {
   const repo = repos.get(name);
   if (!repo) return [];
   const now = Date.now();
-  const data: Item[] = [];
-  for (const entry of repo.entryStatesFor(keys)) {
-    for (const state of entry.items.values()) {
-      data.push(itemOf(name, repo.kind, now, state));
-    }
+  const items: Item[] = [];
+  for (const key of [...keys].sort(strCompare)) {
+    const deleteItem: ItemDelete | undefined = repo.deletes.get(key);
+    if (deleteItem) items.push(deleteItem);
+    for (const item of repo.entryItems(key)) items.push(itemOf(name, item.kind, now, item.payload));
   }
-  return data;
+  return items;
 }
 
-function categoryItems(repos: Repos): Item[] {
-  const now = Date.now();
-  const data: Item[] = [];
-  for (const [name, repo] of repos) {
-    for (const category of repo.allCategories()) {
-      data.push({ repo: name, kind: 'category', time: now, hash: categoryHash(category), payload: category });
-    }
-  }
-  return data;
-}
-
-export function setKind(repos: Repos, name: RepoName, kind: string): void {
-  repoFor(repos, name).kind = kind;
-}
-export type { CategoryState, ItemOf };
+export const MAX_PAGE_ITEMS = 200;

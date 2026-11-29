@@ -2,6 +2,7 @@ import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { SyncServer } from './http.js';
 import { loadOrCreateIdentity } from './identity.js';
+import { RequestLog } from './requests.js';
 import { Store } from './store.js';
 
 const log = (message: string): void => {
@@ -22,9 +23,14 @@ const publicKeyFile = resolve(
 const privateKeyFile = resolve(
   process.env.IDENTITY_PRIVATE_FILE ?? join(stateDir, 'identity.key.pem'),
 );
+const requestsFile = resolve(process.env.REQUESTS_LOG ?? join(stateDir, 'requests.log'));
+
+const requests = new RequestLog(requestsFile, log);
+log(`request log: ${requestsFile}`);
 
 const store = new Store(stateDir, log);
 await store.load();
+store.markDirty();
 
 const identity = await loadOrCreateIdentity(publicKeyFile, privateKeyFile, log);
 log(`identity: ${publicKeyFile} / ${privateKeyFile}`);
@@ -43,6 +49,7 @@ const server = new SyncServer(store, {
   approvalToken,
   identity,
   log,
+  requests,
 });
 
 await server.listen();
@@ -55,6 +62,7 @@ const shutdown = async (signal: string): Promise<void> => {
   log(`received ${signal}, flushing state`);
   await server.close();
   await store.close();
+  await requests.close();
   process.exit(0);
 };
 

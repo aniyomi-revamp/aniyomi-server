@@ -28,6 +28,7 @@ export function text(value: string | null | undefined): bigint {
 function valueOf(part: unknown): bigint {
   if (part === null || part === undefined) return 0n;
   if (part instanceof Dbl) return rawBits(part.value);
+  if (Array.isArray(part)) return fold([...part].sort().map((value) => valueOf(value)));
   if (typeof part === 'bigint') return wrap(part);
   if (typeof part === 'boolean') return part ? 1n : 0n;
   if (typeof part === 'number') {

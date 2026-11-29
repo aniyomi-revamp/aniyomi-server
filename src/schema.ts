@@ -1,142 +1,106 @@
 import { z } from 'zod';
 import {
+  CategoryDeletePayload,
+  CategoryState,
+  DeletePayload,
+  Item,
+  ItemPayload,
+  ItemType,
+  RawMap,
+  SyncRequest,
+  categoryDeleteItemOf,
+  categoryHash,
+  categoryItemOf,
+  deleteItemOf,
+  entryKey,
+  isCategoryDeleteState,
+  isCategoryState,
+  isDeleteState,
   isItemState,
+  itemOf,
   payloadHash,
-  readBigInts,
   readEntryRef,
-  readFlags,
-  type CategoryState,
-  type Item,
-  type ItemState,
-  type SyncRequest,
+  readPayload,
+  toBigInt,
+  toNumber,
 } from './models.js';
 
-const bigintLike = z
-  .union([z.bigint(), z.number().int(), z.string().regex(/^-?\d+$/)])
-  .transform((value) => (typeof value === 'bigint' ? value : BigInt(value)));
-
-const numberLike = z
-  .union([z.number(), z.bigint(), z.string().regex(/^-?\d+(\.\d+)?$/)])
-  .transform((value) => (typeof value === 'number' ? value : Number(value)));
-
-const bigIntMap = z.record(z.string(), bigintLike);
-const flagMap = z.record(z.string(), z.boolean());
-
-const timestamp = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-
-export const entryRefSchema = z.object({
-  source: bigintLike,
-  url: z.string().min(1).max(4096),
-  title: z.string().max(1024).default(''),
+const envelope = z.object({
+  root: z.union([z.bigint(), z.number(), z.string()]).optional(),
+  data: z.array(z.unknown()).max(20_000).default([]),
+  cursor: z.union([z.bigint(), z.number(), z.string()]).optional(),
+  ended: z.boolean().optional(),
 });
-
-export const itemStateSchema = z.object({
-  entry: entryRefSchema,
-  url: z.string().min(1).max(4096),
-  number: numberLike.default(-1),
-  flags: flagMap.default({}),
-  values: bigIntMap.default({}),
-  times: bigIntMap.default({}),
-});
-
-export const entryStateSchema = z.object({
-  ref: entryRefSchema,
-  time: timestamp.default(0),
-  items: z.array(itemStateSchema).max(100_000),
-});
-
-export const categorySchema = z.object({
-  name: z.string().min(1).max(512),
-  order: bigintLike.default(0n),
-  flags: bigintLike.default(0n),
-});
-
-export const itemSchema = z.object({
-  repo: z.string().min(1).max(64),
-  kind: z.string().min(1).max(64),
-  time: timestamp,
-  hash: bigintLike.optional(),
-  payload: z.union([itemStateSchema, categorySchema]),
-});
-
-export const syncRequestSchema = z.object({
-  root: bigintLike.default(0n),
-  data: z.array(itemSchema).max(20_000).default([]),
-});
-
-export type ItemInput = z.infer<typeof itemSchema>;
-export type SyncRequestInput = z.infer<typeof syncRequestSchema>;
 
 export type ParseResult =
   | { ok: true; request: SyncRequest }
   | { ok: false; error: string };
 
+type ItemResult = { item: Item } | { error: string };
+
 export function parseSyncRequest(raw: unknown): ParseResult {
-  const parsed = syncRequestSchema.safeParse(raw);
+  const parsed = envelope.safeParse(raw);
   if (!parsed.success) {
-    return { ok: false, error: formatIssues(parsed.error) };
+    return { ok: false, error: parsed.error.issues.map((issue) => issue.message).join(', ') };
   }
-
   const data: Item[] = [];
-  for (const [index, input] of parsed.data.data.entries()) {
-    try {
-      data.push(toItem(input));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return { ok: false, error: `data[${index}]: ${message}` };
-    }
+  for (let index = 0; index < parsed.data.data.length; index++) {
+    const result = parseItem(parsed.data.data[index]);
+    if ('error' in result) return { ok: false, error: `data[${index}]: ${result.error}` };
+    data.push(result.item);
   }
-  return { ok: true, request: { root: parsed.data.root, data } };
-}
-
-function toItem(input: ItemInput): Item {
-  const payload = normalizePayload(input.payload);
-  const expected = payloadHash(payload);
-  if (input.hash !== undefined && input.hash !== expected) {
-    const debug = JSON.stringify(payload, (_key, value) =>
-      typeof value === 'bigint' 
-        ? value.toString() 
-        : value,
-    );
-    throw new Error(
-      `${input.repo}/${input.kind}: hash mismatch (claimed ${input.hash}, expected ${expected}) payload=${debug.slice(0, 600)}`,
-    );
-  }
-  const base = { repo: input.repo, kind: input.kind, time: input.time, hash: expected };
-  return isItemState(payload) ? { ...base, payload } : { ...base, payload };
-}
-
-function normalizePayload(payload: unknown): ItemState | CategoryState {
-  if (isItemState(payload)) {
-    const state = payload as unknown as Record<string, unknown>;
-    return {
-      entry: readEntryRef(state.entry),
-      url: String(state.url ?? ''),
-      number: Number(state.number ?? -1),
-      flags: readFlags(state.flags),
-      values: readBigInts(state.values),
-      times: readBigInts(state.times),
-    };
-  }
-  const category = (payload ?? {}) as Record<string, unknown>;
   return {
-    name: String(category.name ?? ''),
-    order: typeof category.order === 'bigint' ? category.order : BigInt(Number(category.order ?? 0)),
-    flags: typeof category.flags === 'bigint' ? category.flags : BigInt(Number(category.flags ?? 0)),
+    ok: true,
+    request: {
+      root: toBigInt(parsed.data.root),
+      data,
+      cursor: toNumber(parsed.data.cursor, 0),
+      ended: parsed.data.ended !== false,
+    },
   };
 }
 
-export function validateEntryState(
-  raw: unknown,
-): { ok: true; value: z.infer<typeof entryStateSchema> } | { ok: false; error: string } {
-  const parsed = entryStateSchema.safeParse(raw);
-  if (!parsed.success) return { ok: false, error: formatIssues(parsed.error) };
-  return { ok: true, value: parsed.data };
+export function parseItem(raw: unknown): ItemResult {
+  if (!raw || typeof raw !== 'object') return { error: 'item must be an object' };
+  const map = raw as RawMap;
+  const repo = typeof map.repo === 'string' ? map.repo : '';
+  if (repo.length === 0) return { error: 'missing repo' };
+  const kind = typeof map.kind === 'string' ? map.kind : '';
+  const time = toNumber(map.time, Date.now());
+  const type = map.type === ItemType.DELETE ? ItemType.DELETE : ItemType.UPDATE;
+  const payload = map.payload;
+
+  if (kind === 'category') {
+    if (type === ItemType.DELETE) {
+      if (!isCategoryDeleteState(payload)) return { error: 'invalid category delete payload' };
+      const deleteItem = categoryDeleteItemOf(repo, time, (payload as CategoryDeletePayload).name);
+      return verifyHash(map, deleteItem) ? { item: deleteItem } : { error: hashError(map, deleteItem) };
+    }
+    if (!isCategoryState(payload)) return { error: 'invalid category payload' };
+    const category = payload as CategoryState;
+    const categoryItem = categoryItemOf(repo, time, category);
+    return verifyHash(map, categoryItem) ? { item: categoryItem } : { error: hashError(map, categoryItem) };
+  }
+
+  if (type === ItemType.DELETE) {
+    if (!isDeleteState(payload)) return { error: 'invalid delete payload' };
+    const ref = readEntryRef((payload as DeletePayload).ref);
+    const deleteItem = deleteItemOf(repo, kind, time, ref);
+    return verifyHash(map, deleteItem) ? { item: deleteItem } : { error: hashError(map, deleteItem) };
+  }
+
+  if (!isItemState(payload)) return { error: 'invalid item payload' };
+  const state = itemOf(repo, kind, time, readPayload(payload));
+  return verifyHash(map, state) ? { item: state } : { error: hashError(map, state) };
 }
 
-function formatIssues(error: z.ZodError): string {
-  return error.issues
-    .slice(0, 5)
-    .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
-    .join('; ');
+function verifyHash(raw: RawMap, item: Item): boolean {
+  if (raw.hash === undefined || raw.hash === null) return true;
+  return toBigInt(raw.hash) === item.hash;
 }
+
+function hashError(raw: RawMap, item: Item): string {
+  return `${item.repo}/${item.kind}: hash mismatch (claimed ${String(raw.hash)}, expected ${item.hash})`;
+}
+
+export { categoryHash, entryKey, payloadHash, readPayload };
